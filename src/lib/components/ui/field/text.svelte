@@ -11,8 +11,6 @@
 	export let readonly = false
 	export let max = 0
 
-	const default_type = type
-
 	const handleInput = (e: Event) => {
 		const target = e.target as HTMLInputElement
 		const v = max ? target.value.slice(0, max) : target.value
@@ -39,10 +37,8 @@
 		aria-label={label}
 		on:input={handleInput}
 		on:blur={() => {
-			type = default_type === 'password' ? default_type : type
 			value = value.trim()
 		}}
-		on:focus={() => (type = type === 'password' ? 'text' : type)}
 		class="
 			py-0.5 px-1.5 min-w-0 w-full grow flex font-semibold
 			border-2 rounded-md duration-75 transition outline-none

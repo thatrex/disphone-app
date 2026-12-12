@@ -19,7 +19,7 @@ import {
 	GatewayCloseCodes,
 	type GatewaySendPayload
 } from 'discord-api-types/v10'
-import { wait } from '$lib/utils'
+import { wait } from '$lib/utils/wait'
 
 const RECONNECTABLE_CLOSE_CODES = [
 	1005, // No Status Rcvd
@@ -44,13 +44,11 @@ export interface GatewaySocket extends EventEmitter {
 export class GatewaySocket extends EventEmitter {
 	private ws!: WebSocket
 
-	private hartbeat_interval?: number
-	private missed_heartbeats = 0
+	private heartbeat_timeout?: number
+	private awaiting_heartbeat_ack = false
 	private last_sequence_number: number | null = null
 
-	private indentified = false
-
-	private resumed = false
+	private resume_timeout?: number
 	private resume_attempts = 0
 
 	private _state: SocketState = SocketState.INITIAL
@@ -79,7 +77,7 @@ export class GatewaySocket extends EventEmitter {
 		}
 	}
 
-	private inital_presence: GatewayPresenceUpdateData = {
+	private initial_presence: GatewayPresenceUpdateData = {
 		since: 0,
 		activities: [],
 		status: PresenceUpdateStatus.Online,
@@ -130,7 +128,7 @@ export class GatewaySocket extends EventEmitter {
 		if (initial_gateway_url) this.connection_data.initial_gateway_url = initial_gateway_url
 		if (max_resume_attempts) this.connection_data.max_resume_attempts = max_resume_attempts
 		if (properties) this.connection_data.properties = properties
-		if (presence) this.inital_presence = presence
+		if (presence) this.initial_presence = presence
 
 		this.on('packet', (p) => this.onPacket(p))
 		this.on('state', (s) => {
@@ -172,26 +170,17 @@ export class GatewaySocket extends EventEmitter {
 				}
 			} satisfies GatewayResume)
 
-			this.resumed = false
-			setTimeout(() => {
-				if (!this.resumed) {
-					this.debug?.('Failed to resume. Destroying.')
-					this.destroy(true)
-				}
-			}, 2500)
+			this.resume_timeout = window.setTimeout(() => this.destroy(true), 5000)
 		}
 
 		this.ws.onclose = (e) => {
-			clearInterval(this.hartbeat_interval)
+			clearTimeout(this.heartbeat_timeout)
+			clearTimeout(this.resume_timeout)
+			this.debug?.('Closed with code', e.code)
 			if (['DONE', 'FAILED'].includes(this.state)) return
 
-			if (this.state === SocketState.RESUMING) {
-				this.openSocket(`${this.connection_data.resume_gateway_url}/?v=10&encoding=json`)
-				return
-			}
-
 			if (RECONNECTABLE_CLOSE_CODES.includes(e.code)) {
-				this.doResume('Socket was closed with a reconnectable close code.')
+				this.doResume()
 				return
 			}
 
@@ -199,14 +188,16 @@ export class GatewaySocket extends EventEmitter {
 		}
 	}
 
-	private onMessage(e: MessageEvent<any>) {
+	private onMessage(e: MessageEvent<string>) {
+		let packet: GatewayReceivePayload
 		try {
-			const packet = JSON.parse(e.data)
-			this.debug?.('Received Packet:', packet)
-			this.emit('packet', packet)
-		} catch (err) {
-			this.debug?.('Error Parsing Packet:', err)
+			packet = JSON.parse(e.data)
+		} catch {
+			this.debug?.('Invalid JSON packet')
+			return
 		}
+		this.debug?.('Received opcode', packet.op, packet.t)
+		this.emit('packet', packet)
 	}
 
 	public sendPacket(packet: GatewaySendPayload) {
@@ -215,7 +206,7 @@ export class GatewaySocket extends EventEmitter {
 		}
 
 		try {
-			this.debug?.('Sending Packet:', packet)
+			this.debug?.('Sending opcode', packet.op)
 			this.ws.send(JSON.stringify(packet))
 		} catch (err) {
 			this.debug?.('Error Sending Packet:', err)
@@ -230,24 +221,24 @@ export class GatewaySocket extends EventEmitter {
 			}
 
 			case GatewayOpcodes.Hello: {
-				this.startHartbeat(packet.d.heartbeat_interval)
-				if (!this.indentified) this.sendIdentification()
+				this.startHeartbeat(packet.d.heartbeat_interval)
+				if (this.state === SocketState.INITIALISING) this.sendIdentification()
 				break
 			}
 
 			case GatewayOpcodes.HeartbeatAck: {
-				this.missed_heartbeats = 0
+				this.awaiting_heartbeat_ack = false
 				break
 			}
 
 			case GatewayOpcodes.InvalidSession: {
-				if (packet.d === true) this.doResume('Invalid Session Packet Received.')
+				if (packet.d === true) this.ws.close(4000, 'Resume requested')
 				else this.destroy()
 				break
 			}
 
 			case GatewayOpcodes.Reconnect: {
-				this.doResume('Reconnect Packet Received')
+				this.ws.close(4000, 'Reconnect requested')
 				break
 			}
 
@@ -272,38 +263,39 @@ export class GatewaySocket extends EventEmitter {
 				this.connection_data.session_id = session_id
 				this._identity = { id, username, discriminator, user_bot: !bot }
 
-				this.indentified = true
 				this.emit('state', SocketState.READY)
 				break
 			}
 			case GatewayDispatchEvents.Resumed: {
-				this.emit('state', SocketState.READY)
+				clearTimeout(this.resume_timeout)
 				this.resume_attempts = 0
-				this.resumed = true
+				this.emit('state', SocketState.READY)
 			}
 		}
 	}
 
 	private sendHeartbeat() {
-		this.missed_heartbeats++
+		this.awaiting_heartbeat_ack = true
 		this.sendPacket({
 			op: GatewayOpcodes.Heartbeat,
 			d: this.last_sequence_number
 		} satisfies GatewayHeartbeat)
 	}
 
-	private startHartbeat(interval: number) {
-		this.debug?.('Starting Heartbeat')
-		this.missed_heartbeats = 0
-		interval = interval * Math.random()
-		clearInterval(this.hartbeat_interval)
-		this.hartbeat_interval = setInterval(() => {
-			if (this.missed_heartbeats > 2) {
-				if (this.state !== SocketState.RESUMING) this.doResume('Too many missed heartbeats.')
+	private startHeartbeat(interval: number) {
+		clearTimeout(this.heartbeat_timeout)
+		this.awaiting_heartbeat_ack = false
+		const tick = () => {
+			if (this.ws.readyState !== WebSocket.OPEN) return
+			if (this.awaiting_heartbeat_ack) {
+				this.ws.close(4000, 'Heartbeat timeout')
 				return
 			}
 			this.sendHeartbeat()
-		}, interval)
+			this.heartbeat_timeout = window.setTimeout(tick, interval)
+		}
+		// Only the initial heartbeat is jittered.
+		this.heartbeat_timeout = window.setTimeout(tick, interval * Math.random())
 	}
 
 	private sendIdentification() {
@@ -314,19 +306,13 @@ export class GatewaySocket extends EventEmitter {
 			d: {
 				token: this.connection_data.token,
 				intents: this.connection_data.intents,
-				properties: this.connection_data.properties
+				properties: this.connection_data.properties,
+				presence: this.initial_presence
 			}
 		} satisfies GatewayIdentify)
-
-		this.sendPacket({
-			op: GatewayOpcodes.PresenceUpdate,
-			d: this.inital_presence
-		})
 	}
 
-	private async doResume(reason: string) {
-		this.debug?.('Maybe Resuming. Reason:', reason)
-
+	private async doResume() {
 		const { max_resume_attempts, resume_gateway_url, session_id } = this.connection_data
 
 		if (this.resume_attempts === max_resume_attempts) {
@@ -335,28 +321,24 @@ export class GatewaySocket extends EventEmitter {
 			return
 		}
 
-		if (!this.last_sequence_number || !resume_gateway_url || !session_id) {
+		if (this.last_sequence_number === null || !resume_gateway_url || !session_id) {
 			this.debug?.('Lacking necessary data to resume.')
 			this.destroy(true)
 			return
 		}
 
-		this.resume_attempts++
-		if (this.state !== SocketState.RESUMING) {
-			this.emit('state', SocketState.RESUMING)
-		} else {
-			await wait(1000 * this.resume_attempts)
-		}
-
-		this.debug?.('Resuming')
-
-		if (this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+		this.emit('state', SocketState.RESUMING)
+		const delay = this.resume_attempts++ * 1000
+		if (delay) await wait(delay)
+		if (this.state === SocketState.RESUMING) {
 			this.openSocket(`${resume_gateway_url}/?v=10&encoding=json`)
-		} else this.ws.close()
+		}
 	}
 
 	public destroy(failed?: boolean) {
 		if (['DONE', 'FAILED'].includes(this.state)) return
+		clearTimeout(this.heartbeat_timeout)
+		clearTimeout(this.resume_timeout)
 		this.emit('state', failed ? SocketState.FAILED : SocketState.DONE)
 		this.debug?.('Destroying. Reason:', this.state)
 		this.ws.close(1_000)

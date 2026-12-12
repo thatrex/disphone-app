@@ -4,7 +4,8 @@ import mkcert from 'vite-plugin-mkcert'
 import EntryShakingPlugin from 'vite-plugin-entry-shaking'
 
 export default defineConfig({
-	server: { https: true, proxy: {} },
+	optimizeDeps: { exclude: ['@tabler/icons-svelte'] },
+	server: { https: true, proxy: {}, fs: { allow: ['vendor/libdave'] } },
 	plugins: [
 		sveltekit(),
 		mkcert(),

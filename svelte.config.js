@@ -12,7 +12,14 @@ const pkg = JSON.parse(readFileSync(path, 'utf8'))
 const config = {
 	preprocess: sequence([vitePreprocess(), preprocessMeltUI()]),
 	kit: {
-		adapter: adapter(),
+		adapter: adapter({ runtime: 'nodejs24.x' }),
+		// Target the icon exports directly so the dev server doesn't load thousands of
+		// components through Tabler's top-level namespace exports on every refresh.
+		alias: {
+			'@tabler/icons-svelte': fileURLToPath(
+				new URL('./icons/index', import.meta.resolve('@tabler/icons-svelte'))
+			)
+		},
 		version: { name: pkg.version }
 	}
 }
