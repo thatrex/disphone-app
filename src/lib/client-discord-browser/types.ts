@@ -24,41 +24,18 @@ export type Codecs = {
 	rtx_payload_type: number | null
 }[]
 
-export type ReceiverToDo = keyof typeof ReceiverToDo
-export const ReceiverToDo = {
-	NOTHING: 'NOTHING',
-	ADD: 'ADD',
-	REMOVE: 'REMOVE'
-} as const
-
-export type TransceiverType = keyof typeof TransceiverType
-export const TransceiverType = {
-	SENDER: 'SENDER',
-	RECEIVER: 'RECEIVER'
-} as const
-
-export type Transceiver = Sender | Receiver
-
-export type Sender = {
-	type: 'SENDER'
-	transceiver: RTCRtpTransceiver
-}
-
-export type Receiver = (
-	| { todo: Exclude<ReceiverToDo, 'REMOVE'>; transceiver?: RTCRtpTransceiver }
-	| { todo: 'REMOVE'; transceiver: RTCRtpTransceiver }
-) & {
-	type: 'RECEIVER'
-	ssrc: number
-	user_id: string
-}
-
 export type VoiceSendPayload =
 	| VoiceIdentify
 	| VoiceSelectProtocol
 	| VoiceResume
 	| VoiceHeartbeat
 	| VoiceSpeakingSend
+	| VoiceDataPayload<23 | 31, { transition_id: number }>
+
+// The pinned discord-api-types exposes voice v4. These are the additional v8
+// client list and DAVE messages, with binary bodies after the sequence/opcode.
+export type VoiceBinaryPayload = VoiceDataPayload<25 | 27 | 29 | 30, Uint8Array>
+
 export type VoiceReceivePayload =
 	| VoiceReady
 	| VoiceSessionDescription
@@ -66,21 +43,29 @@ export type VoiceReceivePayload =
 	| VoiceHeartbeatAck
 	| VoiceHello
 	| VoiceResumed
-	| VoiceClientConnect
+	| VoiceDataPayload<11, { user_ids: string[] }>
+	| VoiceDataPayload<12, { user_id: string; audio_ssrc: number }>
 	| VoiceClientDisconnect
+	| VoiceDataPayload<21, { transition_id: number; protocol_version: number }>
+	| VoiceDataPayload<22, { transition_id: number }>
+	| VoiceDataPayload<24, { epoch: number; protocol_version: number }>
+	| VoiceBinaryPayload
 
-interface VoiceDataPayload<OP extends VoiceOpcodes, D = unknown> {
+interface VoiceDataPayload<OP extends number, D> {
 	op: OP
 	d: D
+	seq?: number
 }
 
 export type VoiceIdentify = VoiceDataPayload<VoiceOpcodes.Identify, VoiceIdentifyData>
 export interface VoiceIdentifyData {
 	server_id: string
+	channel_id: string
 	user_id: string
 	session_id: string
 	token: string
 	video: boolean
+	max_dave_protocol_version: number
 }
 
 export type VoiceSelectProtocol = VoiceDataPayload<
@@ -110,13 +95,17 @@ export interface VoiceReadyData {
 	ip: string
 }
 
-export type VoiceHeartbeat = VoiceDataPayload<VoiceOpcodes.Heartbeat, string>
+export type VoiceHeartbeat = VoiceDataPayload<
+	VoiceOpcodes.Heartbeat,
+	{ t: number; seq_ack: number }
+>
 
 export type VoiceSessionDescription = VoiceDataPayload<
 	VoiceOpcodes.SessionDescription,
 	VoiceSessionDescriptionData
 >
 export interface VoiceSessionDescriptionData {
+	dave_protocol_version: number
 	video_codec: string
 	sdp: string
 	media_session_id: string
@@ -132,18 +121,20 @@ export interface VoiceSpeakingSendData {
 
 export type VoiceSpeakingReceive = VoiceDataPayload<VoiceOpcodes.Speaking, VoiceSpeakingReceiveData>
 export interface VoiceSpeakingReceiveData {
-	speaking: 0 | 1
+	speaking: number
 	user_id: string
 	ssrc: number
 }
 
-export type VoiceHeartbeatAck = VoiceDataPayload<VoiceOpcodes.HeartbeatAck, string>
+export type VoiceHeartbeatAck = VoiceDataPayload<VoiceOpcodes.HeartbeatAck, { t: number }>
 
 export type VoiceResume = VoiceDataPayload<VoiceOpcodes.Resume, VoiceResumeData>
 export interface VoiceResumeData {
 	server_id: string
+	channel_id: string
 	session_id: string
 	token: string
+	seq_ack: number
 }
 
 export type VoiceHello = VoiceDataPayload<VoiceOpcodes.Hello, VoiceHelloData>
@@ -153,16 +144,6 @@ export interface VoiceHelloData {
 }
 
 export type VoiceResumed = VoiceDataPayload<VoiceOpcodes.Resumed, null>
-
-export type VoiceClientConnect = VoiceDataPayload<
-	VoiceOpcodes.ClientConnect,
-	VoiceClientConnectData
->
-export interface VoiceClientConnectData {
-	user_id: string
-	ssrc: number
-	speaking: 0 | 1
-}
 
 export type VoiceClientDisconnect = VoiceDataPayload<
 	VoiceOpcodes.ClientDisconnect,

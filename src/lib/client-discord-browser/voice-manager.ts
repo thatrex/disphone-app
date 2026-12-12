@@ -1,7 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unsafe-declaration-merging */
-/* eslint-disable @typescript-eslint/no-non-null-assertion */
-/* eslint-disable @typescript-eslint/no-explicit-any */
-import { SocketState, type AudioSettings, type Codecs, type VoiceReceivePayload } from './types'
+import { SocketState, type AudioSettings, type VoiceReceivePayload } from './types'
 import type { GatewaySocket } from './gateway-socket'
 import EventEmitter from 'eventemitter3'
 import {
@@ -32,7 +30,7 @@ export interface VoiceManager extends EventEmitter {
 }
 
 export class VoiceManager extends EventEmitter {
-	private readonly debug?: (...args: any) => void
+	private readonly debug?: (...args: unknown[]) => void
 
 	private readonly ac: AudioContext
 	private readonly dst_i: MediaStreamAudioDestinationNode
@@ -62,11 +60,8 @@ export class VoiceManager extends EventEmitter {
 
 	private ssrc?: number
 
-	private select_protocol_sdp?: string
-	private codecs?: Codecs
-	private endpoint?: string
-	private token?: string
-
+	private session_id?: string
+	private server?: { endpoint: string; token: string }
 	private reconnect_attempts = 0
 
 	private _state: VoiceManagerState = VoiceManagerState.INITIAL
@@ -94,7 +89,10 @@ export class VoiceManager extends EventEmitter {
 
 		this.gateway = gateway_socket
 		this.gateway.on('packet', (p) => this.onGatewayPacket(p))
-		this.gateway.on('state', (s) => ['DONE', 'FAILED'].includes(s) ?? this._disconnect())
+		this.gateway.on('state', (state) => {
+			if (this.channel_id && (state === 'DONE' || state === 'FAILED'))
+				this.reset(state === 'FAILED')
+		})
 
 		this.audio_settings = {
 			stereo: audio_settings?.stereo ?? false,
@@ -108,8 +106,7 @@ export class VoiceManager extends EventEmitter {
 		})
 	}
 
-	// FIXME: When moving/moved between channels _disconnect is called resulting in channel and guild IDs being nulled
-	/** Update voice state. This can be used to connect/move channels, set speaking and update audio settings. Audio Settings will apply on reconnect. */
+	/** Audio settings apply on the next connection. */
 	public update(params: {
 		guild_id?: string | null
 		channel_id?: string | null
@@ -123,222 +120,205 @@ export class VoiceManager extends EventEmitter {
 		}
 
 		const { guild_id, channel_id, audio_settings, speaking, self_deaf, self_mute } = params
+		if (audio_settings) this.audio_settings = { ...this.audio_settings, ...audio_settings }
+		if (speaking !== undefined) this.speaking = speaking
+		if (self_mute !== undefined) this.self_mute = self_mute
+		if (self_deaf !== undefined) this.self_deaf = self_deaf
 
-		if (audio_settings) {
-			this.audio_settings = {
-				stereo: audio_settings?.stereo ?? this.audio_settings.stereo,
-				bitrate_kbps: audio_settings?.bitrate_kbps ?? this.audio_settings.bitrate_kbps,
-				mode: audio_settings?.mode ?? this.audio_settings.mode
-			}
+		if (channel_id === null || guild_id === null) return this.disconnect()
+		if (channel_id && channel_id !== this.channel_id) {
+			this.closeConnection()
+			this.channel_id = channel_id
+			this.guild_id = guild_id ?? this.guild_id
+			this.session_id = undefined
+			this.server = undefined
+			this.reconnect_attempts = 0
+			this.emit('state', VoiceManagerState.CONNECTING)
+		} else if (speaking !== undefined) this.sendSpeaking()
+
+		if (channel_id || self_mute !== undefined || self_deaf !== undefined) {
+			this.sendVoiceState(this.channel_id)
 		}
+	}
 
-		if (speaking !== undefined) this.setSpeaking(speaking)
-
-		if (
-			guild_id === undefined &&
-			channel_id === undefined &&
-			self_mute === undefined &&
-			self_deaf === undefined
-		) {
-			return
-		}
-
-		this.guild_id = guild_id !== undefined ? guild_id : this.guild_id
-		this.channel_id = channel_id !== undefined ? channel_id : this.channel_id
-		this.self_mute = self_mute !== undefined ? self_mute : this.self_mute
-		this.self_deaf = self_deaf !== undefined ? self_deaf : this.self_deaf
-
+	private sendVoiceState(channel_id: string | null) {
+		if (!this.guild_id || this.gateway.state !== SocketState.READY) return
 		this.gateway.sendPacket({
 			op: GatewayOpcodes.VoiceStateUpdate,
 			d: {
-				guild_id: this.guild_id!,
-				channel_id: this.channel_id,
+				guild_id: this.guild_id,
+				channel_id,
 				self_mute: this.self_mute,
 				self_deaf: this.self_deaf
 			}
 		})
 	}
 
-	private updateState() {
-		const rtc_state = this.rtc?.state
-		const voice_state = this.voice?.state
-
-		if (!rtc_state || !voice_state) return
-
-		switch (true) {
-			case this.state !== 'RECONNECTING' && ['DONE', 'FAILED'].includes(voice_state): {
-				this._disconnect(voice_state === VoiceManagerState.FAILED)
+	private onGatewayPacket(packet: GatewayReceivePayload) {
+		if (!this.channel_id) return
+		// Discord may send these two events in either order. The voice session ID
+		// belongs to our voice state, and the MLS group ID is the channel snowflake.
+		switch (packet.t) {
+			case GatewayDispatchEvents.VoiceStateUpdate: {
+				const { channel_id, guild_id, user_id, session_id } = packet.d
+				if (user_id !== this.gateway.identity?.id || guild_id !== this.guild_id) return
+				if (!channel_id) return this.reset()
+				if (channel_id !== this.channel_id || session_id === this.session_id) return
+				this.session_id = session_id
 				break
 			}
-
-			case rtc_state === 'failed': {
-				if (!(this.reconnect_attempts > 1) && this.endpoint && this.guild_id && this.token) {
-					this.reconnect_attempts++
+			case GatewayDispatchEvents.VoiceServerUpdate: {
+				const { endpoint, guild_id, token } = packet.d
+				if (guild_id !== this.guild_id) return
+				this.server = endpoint ? { endpoint, token } : undefined
+				if (!endpoint) {
+					this.closeConnection()
 					this.emit('state', VoiceManagerState.RECONNECTING)
-					this.initConnection(this.endpoint, this.guild_id, this.token)
-				} else this._disconnect(true)
+					return
+				}
 				break
 			}
+			default:
+				return
+		}
+		this.initConnection()
+	}
 
-			case this.state === 'RECONNECTING' && voice_state === 'RESUMING': {
-				this.emit('state', VoiceManagerState.RECONNECTING)
-				break
-			}
+	private async initConnection() {
+		const { server, session_id, guild_id, channel_id } = this
+		const user_id = this.gateway.identity?.id
+		if (!server || !guild_id || !channel_id || !user_id || !session_id) return
+		this.closeConnection()
+		let rtc: VoiceRTC | undefined
+		try {
+			rtc = new VoiceRTC({ ac: this.ac, debug: !!this.debug })
+			this.rtc = rtc
+			rtc.on('error', (err) => this.fail(err))
+			rtc.on('state', () => this.updateState())
+			this.src_i.connect(rtc.dst)
+			rtc.src.connect(this.dst_o)
 
-			case this.state !== 'RECONNECTING' &&
-				(voice_state === 'INITIALISING' || rtc_state === 'connecting'): {
-				this.emit('state', VoiceManagerState.CONNECTING)
-				break
-			}
-
-			case rtc_state === 'connected': {
-				this.reconnect_attempts = 0
-				this.emit('state', VoiceManagerState.CONNECTED)
-				break
-			}
+			const offer = await rtc.init({
+				audio_settings: this.audio_settings,
+				userId: user_id,
+				channelId: channel_id
+			})
+			if (rtc !== this.rtc) return
+			this.ssrc = offer.ssrc
+			const voice = new VoiceSocket({
+				user_id,
+				session_id,
+				guild_id,
+				channel_id,
+				address: server.endpoint,
+				token: server.token,
+				debug: !!this.debug
+			})
+			this.voice = voice
+			voice.on('state', () => this.updateState())
+			voice.on('packet', (packet) => {
+				if (packet.op === VoiceOpcodes.Ready) {
+					voice.sendSelectProtocol(offer.select_protocol_sdp, offer.codecs)
+				} else this.onVoicePacket(packet)
+			})
+			rtc.on('packet', (packet) => {
+				if (voice.state !== SocketState.READY) return
+				if (packet.d instanceof Uint8Array) voice.sendBinary(packet.op, packet.d)
+				else voice.sendPacket(packet)
+			})
+		} catch (err) {
+			if (rtc === this.rtc) this.fail(err)
 		}
 	}
 
-	private async initConnection(endpoint: string, guild_id: string, token: string) {
-		this.rtc?.close()
-		this.voice?.destroy()
-
-		this.rtc = new VoiceRTC({ ac: this.ac, debug: !!this.debug })
-		this.rtc.on('state', () => this.updateState())
-
-		this.src_i.connect(this.rtc.dst)
-		this.rtc.src.connect(this.dst_o)
-
-		const { select_protocol_sdp, codecs, ssrc } = await this.rtc.init({
-			audio_settings: this.audio_settings
-		})
-
-		this.guild_id = guild_id
-		this.token = token
-		this.endpoint = endpoint
-
-		this.select_protocol_sdp = select_protocol_sdp
-		this.codecs = codecs
-		this.ssrc = ssrc
-
-		this.voice = new VoiceSocket({
-			user_id: this.gateway.identity!.id,
-			session_id: this.gateway.session_id!,
-			address: endpoint,
-			guild_id,
-			token,
-			debug: !!this.debug
-		})
-		this.voice.on('state', () => this.updateState())
-		this.voice.on('packet', (p) => this.onVoicePacket(p))
-	}
-
-	private onGatewayPacket(packet: GatewayReceivePayload) {
-		switch (packet.t) {
-			case GatewayDispatchEvents.VoiceStateUpdate: {
-				const { channel_id, user_id } = packet.d
-
-				if (user_id !== this.gateway.identity!.id) break
-				if (channel_id) break
-
-				this.rtc?.close()
-				this.voice?.destroy()
-
-				break
-			}
-
-			case GatewayDispatchEvents.VoiceServerUpdate: {
-				const { endpoint, guild_id, token } = packet.d
-				if (!endpoint) break
-				this.emit('state', VoiceManagerState.CONNECTING)
-				this.initConnection(endpoint, guild_id, token)
-			}
+	private updateState() {
+		const rtc = this.rtc?.state
+		const voice = this.voice?.state
+		if (!rtc || !voice) return
+		if (voice === 'DONE' || voice === 'FAILED') return this.reset(voice === 'FAILED')
+		if (rtc === 'failed') {
+			if (this.reconnect_attempts++ >= 2) return this.reset(true)
+			this.emit('state', VoiceManagerState.RECONNECTING)
+			return this.initConnection()
+		}
+		if (voice === 'RESUMING' || rtc === 'disconnected') {
+			this.emit('state', VoiceManagerState.RECONNECTING)
+		} else if (rtc === 'connected') {
+			this.reconnect_attempts = 0
+			this.emit('state', VoiceManagerState.CONNECTED)
+		} else {
+			this.emit('state', VoiceManagerState.CONNECTING)
 		}
 	}
 
 	private onVoicePacket(packet: VoiceReceivePayload) {
+		const rtc = this.rtc
+		if (!rtc) return
 		switch (packet.op) {
-			case VoiceOpcodes.Ready: {
-				this.voice!.sendSelectProtocol(this.select_protocol_sdp!, this.codecs!)
+			case VoiceOpcodes.SessionDescription:
+				rtc.onVoicePacket(packet)
+				rtc.setDiscordSDP(packet.d.sdp)
+				this.sendSpeaking()
 				break
-			}
-
-			case VoiceOpcodes.SessionDescription: {
-				this.rtc!.setDiscordSDP(packet.d.sdp)
-				this.setSpeaking(this.speaking)
+			case VoiceOpcodes.Resumed:
+				this.sendSpeaking()
 				break
-			}
-
-			case VoiceOpcodes.Resumed: {
-				this.setSpeaking(this.speaking)
-				break
-			}
-
-			case VoiceOpcodes.Speaking: {
-				const { user_id, ssrc, speaking } = packet.d
-				if (speaking) this.rtc!.addUserAudioReceiver(user_id, ssrc)
-				break
-			}
-
-			case VoiceOpcodes.ClientDisconnect: {
+			case VoiceOpcodes.Speaking:
+			case VoiceOpcodes.ClientConnect: {
 				const { user_id } = packet.d
-				this.rtc!.stopUserAudioReceiver(user_id)
+				const ssrc = packet.op === VoiceOpcodes.Speaking ? packet.d.ssrc : packet.d.audio_ssrc
+				if (user_id && user_id !== this.gateway.identity?.id)
+					rtc.addUserAudioReceiver(user_id, ssrc)
 				break
 			}
+			case VoiceOpcodes.ClientDisconnect:
+				rtc.stopUserAudioReceiver(packet.d.user_id)
+				rtc.onVoicePacket(packet)
+				break
+			default:
+				if (packet.op === 11 || packet.op >= 21) rtc.onVoicePacket(packet)
 		}
 	}
 
-	private setSpeaking(speaking: boolean) {
-		this.speaking = speaking
-
-		this.voice?.sendPacket({
+	private sendSpeaking() {
+		if (this.voice?.state !== SocketState.READY) return
+		this.voice.sendPacket({
 			op: VoiceOpcodes.Speaking,
-			d: {
-				speaking: speaking ? 1 : 0,
-				delay: 0,
-				ssrc: this.ssrc
-			}
+			d: { speaking: this.speaking ? 1 : 0, delay: 0, ssrc: this.ssrc }
 		})
 	}
 
-	private _disconnect(failed?: boolean) {
-		if (['DISCONNECTED', 'FAILED'].includes(this.state)) return
-
-		if (failed && this.gateway.state === SocketState.READY) {
-			this.gateway.sendPacket({
-				op: GatewayOpcodes.VoiceStateUpdate,
-				d: {
-					guild_id: this.guild_id!,
-					channel_id: null,
-					self_mute: this.self_mute,
-					self_deaf: this.self_deaf
-				}
-			})
+	private closeConnection() {
+		if (this.rtc) {
+			this.rtc.removeAllListeners()
+			this.src_i.disconnect(this.rtc.dst)
+			this.rtc.src.disconnect(this.dst_o)
+			this.rtc.close()
+			this.rtc = undefined
 		}
-
-		this.rtc?.close()
-		this.voice?.destroy()
-
-		this.rtc = undefined
+		const voice = this.voice
 		this.voice = undefined
+		voice?.destroy()
+		voice?.removeAllListeners()
+	}
 
+	private fail(error: unknown) {
+		console.error('[Voice Manager] Connection failed', error)
+		this.reset(true)
+	}
+
+	private reset(failed = false) {
+		if (failed) this.sendVoiceState(null)
+		this.closeConnection()
 		this.guild_id = null
 		this.channel_id = null
-
+		this.session_id = undefined
+		this.server = undefined
 		this.emit('state', failed ? VoiceManagerState.FAILED : VoiceManagerState.DISCONNECTED)
 	}
 
 	public disconnect() {
-		this.gateway.sendPacket({
-			op: GatewayOpcodes.VoiceStateUpdate,
-			d: {
-				guild_id: this.guild_id!,
-				channel_id: null,
-				self_mute: this.self_mute,
-				self_deaf: this.self_deaf
-			}
-		})
-
-		this._disconnect()
+		this.sendVoiceState(null)
+		this.reset()
 	}
 }
