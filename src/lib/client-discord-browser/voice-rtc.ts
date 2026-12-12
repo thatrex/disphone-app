@@ -1,242 +1,189 @@
-/* eslint-disable @typescript-eslint/no-unsafe-declaration-merging */
-/* eslint-disable @typescript-eslint/no-explicit-any */
-/* eslint-disable @typescript-eslint/no-non-null-assertion */
 import EventEmitter from 'eventemitter3'
 import { SDP } from './sdp'
 import { VoiceRTCConnectionError, VoiceRTCOfferError } from './errors'
-import {
-	type AudioSettings,
-	type Receiver,
-	type Transceiver,
-	ReceiverToDo,
-	TransceiverType
-} from './types'
-import { generateDummyStream } from '$lib/utils'
+import type { AudioSettings, VoiceReceivePayload } from './types'
+import type { DaveEvent, DaveInit } from './dave.worker'
+import type { DaveResponse } from './dave'
+import { startMediaFlow } from '$lib/utils'
 
-export interface VoiceRTC extends EventEmitter {
-	on(event: 'state', listener: (state: RTCPeerConnectionState) => void): this
-	on(event: '', listener: () => void): this
-	emit(event: 'state', state: RTCPeerConnectionState): boolean
-	emit(event: ''): boolean
+type Receiver = {
+	user_id: string
+	ssrc: number
+	transceiver: RTCRtpTransceiver
+	source: MediaStreamAudioSourceNode
 }
 
-export class VoiceRTC extends EventEmitter {
+export class VoiceRTC extends EventEmitter<{
+	state: (state: RTCPeerConnectionState) => void
+	packet: (packet: DaveResponse) => void
+	error: (error: unknown) => void
+}> {
 	private readonly ac: AudioContext
-	private readonly dst_i: MediaStreamAudioDestinationNode
+	public readonly dst: MediaStreamAudioDestinationNode
 	private readonly dst_o: MediaStreamAudioDestinationNode
-	private readonly src_o: MediaStreamAudioSourceNode
+	public readonly src: MediaStreamAudioSourceNode
 
-	public get dst() {
-		return this.dst_i
-	}
-
-	public get src() {
-		return this.src_o
-	}
-
-	private pc: RTCPeerConnection
+	private readonly pc: RTCPeerConnection
+	private readonly worker: Worker
+	private mediaReady = false
 	private audio_settings?: AudioSettings
 	private discord_sdp?: string
 	private processing = false
-	private transceivers: Transceiver[] = []
+	private dirty = false
+	private readonly users = new Map<string, number>()
+	private readonly receivers = new Map<string, Receiver>()
+	private readonly debug?: (...args: unknown[]) => void
 
-	get state() {
+	get state(): RTCPeerConnectionState {
+		// Keep the dialer in "connecting" until both WebRTC and the sender key are ready.
+		if (this.pc.connectionState === 'connected' && !this.mediaReady) return 'connecting'
 		return this.pc.connectionState
 	}
 
-	private readonly debug?: (...args: any) => void
-
 	constructor(params: { ac: AudioContext; debug?: boolean }) {
 		super()
-		this.debug = !params.debug ? undefined : (...args) => console.debug(`[Voice RTC]`, ...args)
-
+		if (typeof RTCRtpScriptTransform === 'undefined') {
+			throw new VoiceRTCConnectionError(
+				'Discord voice needs a browser with WebRTC encoded transforms.'
+			)
+		}
+		this.debug = !params.debug ? undefined : (...args) => console.debug('[Voice RTC]', ...args)
 		this.ac = params.ac
-		this.dst_i = this.ac.createMediaStreamDestination()
+		this.dst = this.ac.createMediaStreamDestination()
 		this.dst_o = this.ac.createMediaStreamDestination()
-		this.src_o = this.ac.createMediaStreamSource(this.dst_o.stream)
+		this.src = this.ac.createMediaStreamSource(this.dst_o.stream)
 
-		this.on('state', (s) => this.debug?.('State Update:', s))
 		this.pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' })
-		this.pc.onconnectionstatechange = () => this.emit('state', this.pc.connectionState)
+		this.pc.onconnectionstatechange = () => this.emit('state', this.state)
+		this.worker = new Worker(new URL('./dave.worker.ts', import.meta.url), { type: 'module' })
+		this.worker.onerror = (e) => this.emit('error', e.message)
+		this.worker.onmessage = ({ data }: MessageEvent<DaveEvent>) => {
+			if ('error' in data) this.emit('error', data.error)
+			else if ('ready' in data) {
+				this.mediaReady = data.ready
+				this.debug?.('DAVE media ready', data.ready)
+				this.emit('state', this.state)
+			} else this.emit('packet', data)
+		}
+	}
+
+	public onVoicePacket(packet: VoiceReceivePayload) {
+		this.worker.postMessage(packet)
 	}
 
 	private buildSelectProtocolSDP(sdp: string) {
-		const s = new SDP(sdp.split('m=', 2).join('m=').trim())
-		const attributes = ['fingerprint', 'ice-', 'extmap', 'rtpmap']
-		s.set(s.parsed.filter(([, v]) => attributes.filter((a) => v.includes(a)).length))
-		const select_protocol_sdp = s.stringified.trim().replaceAll('\r', '')
-		this.debug?.(`Select Protocol SDP:\n${select_protocol_sdp}`)
-		return select_protocol_sdp
+		const lines = sdp
+			.split(/\r?\n/)
+			.filter((line) => /^a=(fingerprint:|ice-|extmap[:-]|rtpmap:\d+ opus\/)/i.test(line))
+		return [...new Set(lines)].join('\n')
 	}
 
 	private async createOffer() {
 		const offer = await this.pc.createOffer()
 		if (!offer.sdp) throw new VoiceRTCOfferError('SDP was not created.')
-		this.debug?.(`SDP Offer:\n${offer.sdp}`)
 		return offer.sdp
 	}
 
-	private getNonStoppedReceiver(user_id: string) {
-		const index = this.transceivers.findIndex((t) => {
-			if (t.type === TransceiverType.SENDER) return false
-			else return t.user_id === user_id && !t.transceiver?.stopped
-		})
-
-		return this.transceivers[index] as Receiver | undefined
-	}
-
 	public setDiscordSDP(sdp: string) {
-		this.debug?.(`SDP Discord Raw:\n${sdp}`)
 		this.discord_sdp = sdp
 		this.processReceivers()
 	}
 
-	/** Inits the connection. */
-	public async init(params: { audio_settings: AudioSettings }) {
-		if (this.pc.connectionState !== 'new') {
-			throw new VoiceRTCConnectionError('Peer Connection has already been initiated.')
-		}
-
-		this.debug?.('Initiating')
-
+	public async init(params: { audio_settings: AudioSettings; userId: string; channelId: string }) {
 		this.audio_settings = params.audio_settings
-		const [dummy_track] = generateDummyStream(this.ac).getAudioTracks()
-		const transceiver = this.pc.addTransceiver(dummy_track, { direction: 'sendonly' })
-		const [track_i] = this.dst_i.stream.getAudioTracks()
-		transceiver.sender.replaceTrack(track_i)
-
-		this.transceivers.push({
-			type: TransceiverType.SENDER,
-			transceiver
-		})
+		const [track] = this.dst.stream.getAudioTracks()
+		const transceiver = this.pc.addTransceiver(track, { direction: 'sendonly' })
+		transceiver.sender.transform = new RTCRtpScriptTransform(this.worker, {})
 
 		const sdp = await this.createOffer()
 		await this.pc.setLocalDescription({ type: 'offer', sdp })
-
-		const select_protocol_sdp = this.buildSelectProtocolSDP(sdp)
-		const payload_type = Number(sdp.match(/a=rtpmap:(\d+) opus/)![1])
-		const ssrc = Number(sdp.match(/a=ssrc:(\d+) cname/)![1])
+		const payload_type = Number(sdp.match(/a=rtpmap:(\d+) opus/i)?.[1])
+		const ssrc = Number(sdp.match(/a=ssrc:(\d+) cname/)?.[1])
+		if (!ssrc || !payload_type) throw new VoiceRTCOfferError('Missing Opus or audio SSRC')
+		this.worker.postMessage({
+			userId: params.userId,
+			channelId: params.channelId,
+			ssrc,
+			debug: !!this.debug
+		} satisfies DaveInit)
 
 		return {
 			ssrc,
-			select_protocol_sdp,
+			select_protocol_sdp: this.buildSelectProtocolSDP(sdp),
 			codecs: [
-				{
-					name: 'opus',
-					type: 'audio',
-					priority: 1000,
-					payload_type,
-					rtx_payload_type: null
-				}
+				{ name: 'opus', type: 'audio', priority: 1000, payload_type, rtx_payload_type: null }
 			]
 		}
 	}
 
-	/** Add user audio receiver if no active user receiver is found. */
 	public addUserAudioReceiver(user_id: string, ssrc: number) {
-		if (this.audio_settings?.mode === 'sendonly') return
-
-		const receiver = this.getNonStoppedReceiver(user_id)
-
-		if (!receiver) {
-			this.transceivers.push({
-				type: TransceiverType.RECEIVER,
-				user_id,
-				ssrc,
-				todo: ReceiverToDo.ADD
-			})
-
-			this.processReceivers()
+		if (this.audio_settings?.mode === 'sendonly' || !ssrc || this.users.get(user_id) === ssrc)
 			return
-		}
-
-		if (receiver.todo === ReceiverToDo.REMOVE) {
-			receiver.todo = ReceiverToDo.NOTHING as typeof ReceiverToDo.REMOVE
-		}
-	}
-
-	/** Stop active user receiver. */
-	public stopUserAudioReceiver(user_id: string) {
-		if (this.audio_settings?.mode === 'sendonly') return
-
-		const receiver = this.getNonStoppedReceiver(user_id)
-
-		if (!receiver) return
-
-		if (receiver.todo === ReceiverToDo.ADD) {
-			receiver.todo = ReceiverToDo.NOTHING
-			return
-		}
-
-		receiver.todo = ReceiverToDo.REMOVE
+		this.users.set(user_id, ssrc)
 		this.processReceivers()
 	}
 
+	public stopUserAudioReceiver(user_id: string) {
+		if (this.users.delete(user_id)) this.processReceivers()
+	}
+
+	// A user can rejoin or change SSRC while the previous offer is in flight.
+	// Reconcile against the latest list after each serialized negotiation.
 	private async processReceivers() {
+		this.dirty = true
 		if (this.processing || !this.discord_sdp) return
-
-		this.debug?.('Processing Started')
 		this.processing = true
-
-		for (const t of this.transceivers) {
-			if (t.type === TransceiverType.SENDER) continue
-
-			if (t.todo === ReceiverToDo.ADD) {
-				const transceiver = this.pc.addTransceiver('audio', { direction: 'recvonly' })
-
-				const stream = new MediaStream()
-				stream.addTrack(transceiver.receiver.track)
-				this.ac.createMediaStreamSource(stream).connect(this.dst_o)
-
-				t.transceiver = transceiver
-				t.todo = ReceiverToDo.NOTHING
-				continue
-			}
-
-			if (t.todo === ReceiverToDo.REMOVE) {
-				t.transceiver.stop()
-				t.todo = ReceiverToDo.NOTHING as typeof ReceiverToDo.REMOVE
-				continue
-			}
-		}
-
 		try {
-			await this.updatePeerConnection(this.discord_sdp)
-		} catch (e) {
-			console.warn('Error Updating Peer Connection: ', e)
+			while (this.dirty && this.pc.signalingState !== 'closed') {
+				this.dirty = false
+				for (const [id, receiver] of this.receivers) {
+					if (this.users.get(id) === receiver.ssrc) continue
+					receiver.source.disconnect()
+					receiver.transceiver.stop()
+					this.receivers.delete(id)
+				}
+				for (const [user_id, ssrc] of this.users) {
+					if (this.receivers.has(user_id)) continue
+					const transceiver = this.pc.addTransceiver('audio', { direction: 'recvonly' })
+					transceiver.receiver.transform = new RTCRtpScriptTransform(this.worker, {
+						userId: user_id
+					})
+					const stream = new MediaStream([transceiver.receiver.track])
+					startMediaFlow(stream)
+					const source = this.ac.createMediaStreamSource(stream)
+					source.connect(this.dst_o)
+					this.receivers.set(user_id, { user_id, ssrc, transceiver, source })
+				}
+				await this.updatePeerConnection(this.discord_sdp)
+			}
+		} catch (err) {
+			if (this.pc.signalingState !== 'closed') this.emit('error', err)
+		} finally {
+			this.processing = false
 		}
-
-		const continueProcessing =
-			!['closed', 'failed'].includes(this.pc.connectionState) &&
-			this.transceivers.find((t) => {
-				if (t.type === TransceiverType.SENDER) return false
-				else return t.todo !== ReceiverToDo.NOTHING
-			})
-
-		this.processing = false
-
-		if (continueProcessing) {
-			this.debug?.(`Processing Continuing`)
-			await this.processReceivers()
-			return
-		}
-
-		this.debug?.(`Processing Done\ntransceivers:`, this.transceivers)
 	}
 
 	private async updatePeerConnection(discord_sdp: string) {
 		const offer_sdp = await this.createOffer()
 		await this.pc.setLocalDescription({ type: 'offer', sdp: offer_sdp })
 
+		const fields = new SDP(discord_sdp).parsed
+		const required = (chr: string, prefix: string) => {
+			const field = fields.find(([key, value]) => key === chr && value.startsWith(prefix))
+			if (!field) throw new VoiceRTCConnectionError(`Discord SDP missing ${chr}=${prefix}`)
+			return field[1]
+		}
+		const in_ip4 = required('c', 'IN ')
+		const ice_ufrag = required('a', 'ice-ufrag:')
+		const ice_pwd = required('a', 'ice-pwd:')
+		const fingerprint = required('a', 'fingerprint:')
+		const candidate = required('a', 'candidate:')
+		const rtcp_num = discord_sdp.match(/a=rtcp:(\d+)/)?.[1] ?? candidate.split(/\s+/)[5]
+		const payload_type = offer_sdp.match(/a=rtpmap:(\d+) opus/i)?.[1]
 		const remote_sdp = new SDP()
 		for (const [i, s] of offer_sdp.split('m=').entries()) {
 			const section = new SDP(i === 0 ? s : `m=${s}`)
 			const parsed_section = new SDP()
-
-			const [, in_ip4, rtcp, ice_ufrag, ice_pwd, fingerprint, candidate] = discord_sdp
-				.replaceAll('\n\r', '\n')
-				.split('\n')
-				.map((line) => line.split('=')[1])
 
 			if (i === 0) {
 				for (const [chr, val] of section.parsed) {
@@ -258,15 +205,13 @@ export class VoiceRTC extends EventEmitter {
 				continue
 			}
 
-			const mid = section.stringified.match(/a=mid:(\d+)/)![1]
-			const payload_type = offer_sdp.match(/a=rtpmap:(\d+) opus/)![1]
-			const transceiver = this.transceivers.find(({ transceiver }) => transceiver?.mid === mid)!
-			const rtcp_num = rtcp.split(':')[1]
+			const mid = section.stringified.match(/a=mid:(\S+)/)?.[1]
+			const receiver = [...this.receivers.values()].find((r) => r.transceiver.mid === mid)
 
 			for (const [chr, val] of section.parsed) {
 				if (i === 1 && val.startsWith(`fmtp:${payload_type}`)) {
-					const bitrate = this.audio_settings!.bitrate_kbps * 1_000
-					const stereo = this.audio_settings!.stereo ? 1 : 0
+					const bitrate = (this.audio_settings?.bitrate_kbps ?? 64) * 1_000
+					const stereo = this.audio_settings?.stereo ? 1 : 0
 					const v = `fmtp:${payload_type} minptime=10;useinbandfec=1;usedtx=1;stereo=${stereo};maxaveragebitrate=${bitrate}`
 					parsed_section.add(chr, v)
 					continue
@@ -327,8 +272,8 @@ export class VoiceRTC extends EventEmitter {
 			parsed_section.add('a', `rtcp:${rtcp_num}`)
 			parsed_section.add('a', candidate)
 
-			if (transceiver.type === TransceiverType.RECEIVER) {
-				const { user_id, ssrc } = transceiver
+			if (receiver) {
+				const { user_id, ssrc } = receiver
 				parsed_section.add('a', `msid:${user_id}-${ssrc} a${user_id}-${ssrc}`)
 				parsed_section.add('a', `ssrc:${ssrc} cname:${user_id}-${ssrc}`)
 			}
@@ -336,14 +281,14 @@ export class VoiceRTC extends EventEmitter {
 			remote_sdp.concat(parsed_section.parsed)
 		}
 
-		this.debug?.(`SDP Answer Parsed:\n${remote_sdp.stringified}`)
 		await this.pc.setRemoteDescription({ type: 'answer', sdp: remote_sdp.stringified })
 	}
 
 	/** Stop all transceivers and closes connection. */
 	public close() {
 		if (this.pc.connectionState === 'closed') return
-		this.debug?.('Closing')
+		this.worker.terminate()
+		for (const receiver of this.receivers.values()) receiver.source.disconnect()
 		for (const transceiver of this.pc.getTransceivers()) transceiver.stop()
 		this.pc.close()
 	}

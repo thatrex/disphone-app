@@ -1,15 +1,18 @@
 /* eslint-disable @typescript-eslint/no-unsafe-declaration-merging */
 import Client from '$lib/client-discord-browser'
 import type { VoiceManager } from '$lib/client-discord-browser/voice-manager'
-import { noop } from '$lib/utils'
 import {
 	ActivityType,
 	GatewayDispatchEvents,
 	GatewayIntentBits,
 	PresenceUpdateStatus,
+	type APIVoiceState,
 	type GatewayPresenceUpdateData
 } from 'discord-api-types/v10'
 import EventEmitter from 'eventemitter3'
+
+type VoiceChannel = { guild_id: string; channel_id: string }
+type GuildSnapshot = { id: string; voice_states?: APIVoiceState[] }
 
 export type BotButtonClientState = keyof typeof BotButtonClientState
 export const BotButtonClientState = {
@@ -61,11 +64,9 @@ class BotButtonClient extends EventEmitter {
 		status: PresenceUpdateStatus.Invisible,
 		activities: []
 	}
-	private bot_user_id: string | null = null
-	private usr_user_id: string | null = null
-	private usr_guild_id: string | null = null
-	private usr_channel_id: string | null = null
-	private bot_channel_id: string | null = null
+	private usr_user_id = ''
+	private userChannel?: VoiceChannel
+	private botChannel?: VoiceChannel
 
 	private _state: BotButtonClientState = 'INITIAL'
 
@@ -82,21 +83,18 @@ class BotButtonClient extends EventEmitter {
 		this.src_o = this.ac.createMediaStreamSource(this.dst_o.stream)
 	}
 
-	private updateState() {
+	private updateState = () => {
 		const state_bot = this.bot?.state
 		const state_voice = this.voice?.state
 
 		switch (true) {
 			case state_voice === 'FAILED' || state_bot === 'FAILED': {
-				this._state = 'FAILED'
-				this.shutdown()
-				break
+				return this.shutdown(true)
 			}
 			case state_bot === 'DONE': {
-				this._state = 'DONE'
-				break
+				return this.shutdown()
 			}
-			case state_voice === 'CONNECTING': {
+			case state_voice === 'CONNECTING' || state_voice === 'RECONNECTING': {
 				this._state = 'CONNECTING'
 				break
 			}
@@ -105,6 +103,7 @@ class BotButtonClient extends EventEmitter {
 				break
 			}
 			case state_voice === 'DISCONNECTED': {
+				this.botChannel = undefined
 				this._state = 'WAITING'
 				break
 			}
@@ -115,7 +114,7 @@ class BotButtonClient extends EventEmitter {
 					ac: this.ac,
 					audio_settings: { mode: 'sendrecv' }
 				})
-				this.voice.on('state', () => this.updateState())
+				this.voice.on('state', this.updateState)
 				this.src_i.connect(this.voice.dst)
 				this.voice.src.connect(this.dst_o)
 				break
@@ -126,12 +125,13 @@ class BotButtonClient extends EventEmitter {
 	}
 
 	public async init(params: { token: string; debug?: boolean }) {
+		if (this.bot) return
 		this._state = 'INITIAL'
 
-		this.bot = new Client({
+		const bot = new Client({
 			token: params.token,
 			debug: params.debug,
-			intents: GatewayIntentBits.GuildVoiceStates,
+			intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildVoiceStates,
 			properties: {
 				os: 'linux',
 				browser: 'Discord Android',
@@ -140,77 +140,69 @@ class BotButtonClient extends EventEmitter {
 			presence: this.bot_presence
 		})
 
-		this.bot.on('state', () => this.updateState())
-
-		this.bot.gateway.on('packet', ({ t, d }) => {
-			if (t !== GatewayDispatchEvents.Ready) return
-			this.bot_user_id = d.user.id
-			if (d.user.bot) return // only non bots recieve voice states
-
-			for (const { id, voice_states } of d.guilds) {
-				for (const { user_id, channel_id } of voice_states) {
-					if (user_id === this.usr_user_id) {
-						this.usr_channel_id = channel_id
-						break
-					}
-				}
-
-				if (this.usr_channel_id) {
-					this.usr_guild_id = id
+		this.bot = bot
+		bot.on('state', this.updateState)
+		bot.gateway.on('packet', ({ t, d }) => {
+			if (bot !== this.bot) return
+			switch (t) {
+				case GatewayDispatchEvents.Ready:
+				case 'READY_SUPPLEMENTAL':
+					this.readGuilds(d.guilds ?? [])
 					break
-				}
-			}
-
-			if (this.usr_channel_id) {
-				this.move({
-					guild_id: this.usr_guild_id,
-					channel_id: this.usr_channel_id
-				})
-			}
-		})
-
-		this.bot.gateway.on('packet', ({ t, d }) => {
-			if (t !== GatewayDispatchEvents.VoiceStateUpdate) return
-
-			const { member, channel_id, guild_id } = d
-			const { id, username } = member.user
-
-			if (id === this.usr_user_id || username === this.usr_user_id) {
-				this.usr_channel_id = channel_id
-				this.usr_guild_id = this.usr_channel_id ? guild_id : null
-
-				if (this.bot_follow_mode || (this.usr_channel_id && !this.bot_channel_id)) {
-					if (!this.usr_channel_id) this.voice?.disconnect()
-					else if (this.bot_channel_id !== this.usr_channel_id) {
-						this.move({
-							guild_id: this.usr_guild_id,
-							channel_id: this.usr_channel_id
-						})
-					}
-					return
-				}
-			}
-
-			if (id === this.bot_user_id) {
-				this.bot_channel_id = channel_id
+				case GatewayDispatchEvents.GuildCreate:
+					this.readGuilds([d])
+					break
+				case GatewayDispatchEvents.VoiceStateUpdate:
+					this.onVoiceState(d)
+					break
+				case GatewayDispatchEvents.Resumed:
+					this.move()
+					break
 			}
 		})
 
-		this.bot.start()
+		bot.start()
+	}
+
+	private matchesUser(state: APIVoiceState) {
+		return /^\d+$/.test(this.usr_user_id)
+			? state.user_id === this.usr_user_id
+			: state.member?.user?.username === this.usr_user_id
+	}
+
+	private readGuilds(guilds: GuildSnapshot[]) {
+		// The initial voice states may arrive separately from READY and omit guild_id.
+		for (const { id, voice_states } of guilds) {
+			const state = voice_states?.find((s) => this.matchesUser(s))
+			if (!state?.channel_id) continue
+			this.userChannel = { guild_id: id, channel_id: state.channel_id }
+			this.move()
+			break
+		}
+	}
+
+	private onVoiceState(state: APIVoiceState) {
+		const { guild_id, channel_id, user_id } = state
+		if (!guild_id) return
+		const channel = channel_id ? { guild_id, channel_id } : undefined
+		if (user_id === this.bot?.gateway.identity?.id) {
+			if (guild_id === this.botChannel?.guild_id) this.botChannel = channel
+			return
+		}
+		if (!this.matchesUser(state)) return
+		// A leave for the previous guild can arrive after a join in another.
+		if (!channel && guild_id !== this.userChannel?.guild_id) return
+
+		this.userChannel = channel
+		this.move()
 	}
 
 	public setFollowMode(params: { mode: boolean; user_id: string }) {
 		const { mode, user_id } = params
+		if (this.usr_user_id !== user_id) this.userChannel = undefined
 		this.bot_follow_mode = mode
 		this.usr_user_id = user_id
-		if (!mode) return
-		if (!this.usr_channel_id) this.voice?.disconnect()
-		else {
-			this.move({
-				guild_id: this.usr_guild_id,
-				channel_id: this.usr_channel_id
-			})
-		}
+		if (mode) this.move()
 	}
 
 	public setPresence(params: VoiceBotButtonPresence) {
@@ -221,20 +213,24 @@ class BotButtonClient extends EventEmitter {
 		this.bot?.setPresence(this.bot_presence)
 	}
 
-	private move(params: { guild_id: string | null; channel_id: string | null }) {
-		try {
-			this.voice?.update({
-				speaking: this.speaking,
-				self_deaf: this.self_deaf,
-				self_mute: this.self_mute,
-				...params,
-				// TODO: Remove after VoiceManager FIXME fixed
-				channel_id: this.usr_channel_id,
-				guild_id: this.usr_guild_id
-			})
-		} catch {
-			noop()
+	private move() {
+		if (!this.voice || this.bot?.state !== 'READY') return
+		if (!this.bot_follow_mode && this.botChannel) return
+		if (this.botChannel?.channel_id === this.userChannel?.channel_id) return
+
+		if (this.botChannel && this.botChannel.guild_id !== this.userChannel?.guild_id) {
+			this.botChannel = undefined
+			this.voice.disconnect()
 		}
+		if (!this.userChannel) return
+
+		this.botChannel = this.userChannel
+		this.voice.update({
+			...this.botChannel,
+			speaking: this.speaking,
+			self_deaf: this.self_deaf,
+			self_mute: this.self_mute
+		})
 	}
 
 	public update(params: { speaking?: boolean; self_mute?: boolean; self_deaf?: boolean }) {
@@ -242,25 +238,27 @@ class BotButtonClient extends EventEmitter {
 		this.speaking = speaking !== undefined ? speaking : this.speaking
 		this.self_deaf = self_deaf !== undefined ? self_deaf : this.self_deaf
 		this.self_mute = self_mute !== undefined ? self_mute : this.self_mute
-		try {
-			this.voice?.update({
-				...params,
-				// TODO: Remove after VoiceManager FIXME fixed
-				channel_id: this.usr_channel_id,
-				guild_id: this.usr_guild_id
-			})
-		} catch {
-			noop()
-		}
+		if (!this.botChannel || this.bot?.state !== 'READY') return
+		this.voice?.update(params)
 	}
 
-	public shutdown() {
-		this.bot?.shutdown()
+	public shutdown(failed = false) {
+		const { bot, voice } = this
+		if (!bot) return
+		bot.off('state', this.updateState)
+		voice?.off('state', this.updateState)
 		this.voice = undefined
 		this.bot = undefined
-		this.usr_channel_id = null
-		this.usr_guild_id = null
-		this.bot_channel_id = null
+		if (voice) {
+			this.src_i.disconnect(voice.dst)
+			voice.src.disconnect(this.dst_o)
+			if (this.botChannel && bot.state === 'READY' && voice.state !== 'FAILED') voice.disconnect()
+		}
+		bot.shutdown()
+		this.userChannel = undefined
+		this.botChannel = undefined
+		this._state = failed ? 'FAILED' : 'DONE'
+		this.emit('state', this.state)
 	}
 }
 

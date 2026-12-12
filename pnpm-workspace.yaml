@@ -1,0 +1,7 @@
+packages:
+  - '.'
+
+allowBuilds:
+  '@sveltejs/kit': true
+  esbuild: true
+  vue-demi: false

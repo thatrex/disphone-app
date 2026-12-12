@@ -116,15 +116,13 @@
 
 	$: gin_i_browser.gain.value = !muted_in && !bot_connected ? level_in / 100 : 0
 	$: lvl_out_browser = !muted_out && !bot_connected ? level_out / 100 : 0
-	$: !lvl_out_browser
-		? gin_o_browser.gain.linearRampToValueAtTime(0, ac.currentTime + 0.05)
-		: gin_o_browser.gain.exponentialRampToValueAtTime(lvl_out_browser, ac.currentTime + 0.05)
+	$: if (!lvl_out_browser) gin_o_browser.gain.linearRampToValueAtTime(0, ac.currentTime + 0.05)
+	else gin_o_browser.gain.exponentialRampToValueAtTime(lvl_out_browser, ac.currentTime + 0.05)
 
 	$: gin_i_bot.gain.value = !muted_in && bot_connected ? level_in / 100 : 0
 	$: lvl_out_bot = !muted_out && bot_connected ? level_out / 100 : 0
-	$: !lvl_out_bot
-		? gin_o_bot.gain.linearRampToValueAtTime(0, ac.currentTime + 0.05)
-		: gin_o_bot.gain.exponentialRampToValueAtTime(lvl_out_bot, ac.currentTime + 0.05)
+	$: if (!lvl_out_bot) gin_o_bot.gain.linearRampToValueAtTime(0, ac.currentTime + 0.05)
+	else gin_o_bot.gain.exponentialRampToValueAtTime(lvl_out_bot, ac.currentTime + 0.05)
 
 	// Browser Audio
 	const audio_browser = new Audio()
@@ -215,6 +213,7 @@
 				const name = sound === 'auto_answered' ? 'connected' : sound
 				if (conference_play_sounds) player_conf.play({ name })
 			}
+			// Falls through to play the same event on the active output.
 			default: {
 				player.play({
 					name: sound,
@@ -329,9 +328,8 @@
 		// existing call
 		const call = $calls[initial_call_idx]
 		const disconnect_timeout = cu.hungup ? 0 : disconnected_timeout_ms
-		!disconnect_timeout && cu.progress === 'DISCONNECTED'
-			? removeCall(cu.id)
-			: ($calls[initial_call_idx] = { ...call, ...cu })
+		if (!disconnect_timeout && cu.progress === 'DISCONNECTED') removeCall(cu.id)
+		else $calls[initial_call_idx] = { ...call, ...cu }
 
 		if (call.progress === cu.progress) return
 		if (!$call_ids_connecting_i.length) stopRingIn?.()
@@ -340,15 +338,15 @@
 		switch (cu.progress) {
 			case 'CONNECTED': {
 				if (cu.type === 'INBOUND' && cu.destination) $redial_string = cu.destination
-				cu.type === 'INBOUND' && inbound_call_mode === 'AA'
-					? playSound('auto_answered')
-					: playSound('connected')
+				playSound(
+					cu.type === 'INBOUND' && inbound_call_mode === 'AA' ? 'auto_answered' : 'connected'
+				)
 				break
 			}
 			case 'DISCONNECTED': {
 				if (disconnect_timeout) setTimeout(() => removeCall(cu.id), disconnect_timeout)
 				if (cu.type === 'INBOUND' && inbound_call_mode === 'DND') break
-				$call_ids_active.length ? playSound('disconnected') : playSound('done')
+				playSound($call_ids_active.length ? 'disconnected' : 'done')
 				break
 			}
 		}
@@ -371,7 +369,9 @@
 					release = undefined
 				}
 			}
-		} catch {}
+		} catch {
+			// Wake locks are optional and may be unavailable in a background tab.
+		}
 	})()
 
 	// Bot
@@ -398,10 +398,11 @@
 
 	const botBtnBlink = () => (bot_btn_color_on = bot_btn_color_on === 'mono' ? 'blue' : 'mono')
 
-	// stop media when bot connected; only only app can use the mic at a time on mobile
-	const statMedia = () => user_media_manager.start()
-	const stopMedia = () => user_media_manager.stop()
-	$: if (initiated) bot_connected ? stopMedia() : statMedia()
+	// Only one app can use the microphone at a time on mobile.
+	$: if (initiated) {
+		if (bot_connected) user_media_manager.stop()
+		else user_media_manager.start()
+	}
 
 	// bot speaking
 	let bot_sounds_playing_count = 0
@@ -511,7 +512,9 @@
 
 		loadSounds()
 
-		for (const p of sip_profiles) phone.addProfile(p)
+		for (const p of sip_profiles) {
+			if (p.server_sip && p.username) phone.addProfile(p)
+		}
 
 		const profile_bot = bot_discord_profiles[0]
 		if (profile_bot.bot_token && bot_discord_autostart_enabled) {
@@ -537,7 +540,7 @@
 	// Toggles
 
 	// users often try enabling DND to stop inbound ringing
-	$: inbound_call_mode !== 'DND' || stopRingIn?.()
+	$: if (inbound_call_mode === 'DND') stopRingIn?.()
 
 	subscribeKey(state, 'conference_enabled', (v) => {
 		const ids = !v ? [] : $calls.map((c) => c.id)
@@ -590,7 +593,8 @@
 			on:click={() => {
 				interaction = true
 				if (alert_dialog_issue === 'webrtc') location.reload()
-				else !initiated ? init() : getMedia()
+				else if (!initiated) init()
+				else getMedia()
 			}}
 		/>
 	</div>
